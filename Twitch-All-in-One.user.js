@@ -2,7 +2,9 @@
 // @name         Twitch – All in One
 // @author       Knoks
 // @namespace    https://github.com/local/twitch-theater-mode
-// @version      1.8.5
+// @version      1.8.6
+// @updateURL    https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/Twitch-All-in-One.user.js
+// @downloadURL  https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/Twitch-All-in-One.user.js
 // @description  Mode Studio automatique, volume à la molette, anti-spoil et masquage personnalisable des éléments Twitch.
 // @icon         https://www.twitch.tv/favicon.ico
 // @match        https://www.twitch.tv/*
