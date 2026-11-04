@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube – All in One
 // @namespace    http://tampermonkey.net/
-// @version      8.2.1
+// @version      8.2.2
 // @updateURL    https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/YouTube-All-in-One.user.js
 // @downloadURL  https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/YouTube-All-in-One.user.js
 // @description  Volume précis à 1% sur YouTube + qualité max automatique + sans Shorts
