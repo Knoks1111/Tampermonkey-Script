@@ -1,0 +1,7 @@
+/*
+!/*.js
+!/.gitignore
+!/.github/
+/.github/*
+!/.github/workflows/
+!/.github/scripts/
