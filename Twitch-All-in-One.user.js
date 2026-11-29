@@ -2,7 +2,7 @@
 // @name         Twitch – All in One
 // @author       Knoks
 // @namespace    https://github.com/local/twitch-theater-mode
-// @version      1.8.7
+// @version      1.8.8
 // @updateURL    https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/Twitch-All-in-One.user.js
 // @downloadURL  https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/Twitch-All-in-One.user.js
 // @description  Mode Studio automatique, volume à la molette, anti-spoil et masquage personnalisable des éléments Twitch.
@@ -11,6 +11,8 @@
 // @match        https://twitch.tv/*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        unsafeWindow
+// @sandbox      raw
 // @run-at       document-start
 // ==/UserScript==
 
@@ -148,6 +150,171 @@
   });
 
   waitForPlaying();
+})();
+
+(function () {
+  'use strict';
+
+  function qualityWorker() {
+  if (window.__tsbQualityWorker) return;
+  window.__tsbQualityWorker = true;
+  const GM_getValue = (key, fallback) => {
+    try {
+      const config = JSON.parse(document.documentElement.getAttribute('data-tsb-quality-config') || '{}');
+      return config[key] ?? fallback;
+    } catch { return fallback; }
+  };
+  const enabledKey = 'ttv_feature_quality_auto_v1';
+  const targetKey = 'ttv_preferred_quality_v1';
+  const page = window;
+  const originals = new Map();
+  let waitingForQuality = false, navigationVideo = null;
+
+  function findQualityPlayer(video) {
+    for (let el = video; el; el = el.parentElement) {
+      const key = Object.keys(el).find(name => /^__react(?:Fiber|InternalInstance)\$/.test(name));
+      for (let fiber = key && el[key], depth = 0; fiber && depth < 100; fiber = fiber.return, depth++) {
+        const candidates = [fiber.stateNode?.props?.mediaPlayerInstance, fiber.memoizedProps?.mediaPlayerInstance, fiber.stateNode?.player, fiber.stateNode];
+        const player = candidates.find(value => typeof value?.getQualities === 'function' && typeof value?.setQuality === 'function');
+        if (player) return player;
+      }
+    }
+    return null;
+  }
+
+  function chooseQuality(qualities, target) {
+    const ranked = qualities.map(quality => ({
+      quality,
+      height: Number(quality.height) || Number(`${quality.group || ''} ${quality.name || ''}`.match(/(\d{3,4})p/i)?.[1]) || 0,
+    })).filter(item => item.height > 0);
+    ranked.sort((a, b) => Math.abs(a.height - target) - Math.abs(b.height - target)
+      || a.height - b.height || (Number(b.quality.framerate) || 0) - (Number(a.quality.framerate) || 0)
+      || (Number(b.quality.bitrate) || 0) - (Number(a.quality.bitrate) || 0));
+    return ranked[0]?.quality;
+  }
+
+  function readQualityPlayer() {
+    const video = [...page.document.querySelectorAll('video')].find(el => !el.closest('[data-a-target="front-page-carousel"], article'));
+    const player = video && findQualityPlayer(video);
+    const qualities = player?.getQualities() || [];
+    const options = qualities.map(q => ({
+      height: Number(q.height) || Number(`${q.group || ''} ${q.name || ''}`.match(/(\d{3,4})p/i)?.[1]) || 0,
+      fps: Number(q.framerate) || 0,
+    })).filter(q => q.height >= 160 && q.height <= 1440);
+    const json = JSON.stringify(options);
+    if (document.documentElement.getAttribute('data-tsb-quality-options') !== json) {
+      document.documentElement.setAttribute('data-tsb-quality-options', json);
+      window.dispatchEvent(new Event('tsb-quality-options'));
+    }
+    return {player, qualities};
+  }
+
+  function applyQuality() {
+    if (GM_getValue(enabledKey, false) !== true) return;
+    try {
+      const {player, qualities} = readQualityPlayer();
+      if (!player) return;
+      const selected = chooseQuality(qualities, Number(GM_getValue(targetKey, 1080)));
+      if (!selected) return;
+      const current = player.getQuality?.();
+      const auto = player.isAutoQualityMode?.();
+      if (!originals.has(player)) originals.set(player, { quality: current, auto });
+      if (current?.group === selected.group && current?.name === selected.name && auto === false) return true;
+      // Réinitialise le verrou d'une qualité choisie manuellement dans Twitch.
+      if (auto === false) player.setAutoQualityMode?.(true);
+      player.setAutoQualityMode?.(false);
+      player.setQuality(selected, true);
+      return true;
+    } catch {}
+  }
+
+  const startupObserver = new MutationObserver(() => {
+    if (navigationVideo?.isConnected !== false && navigationVideo) {
+      const video = page.document.querySelector('video');
+      if (video === navigationVideo) return;
+    }
+    finishStartup();
+  });
+  function finishStartup() {
+    if (!waitingForQuality || !applyQuality()) return;
+    waitingForQuality = false;
+    navigationVideo = null;
+    startupObserver.disconnect();
+  }
+  function startQualitySession(navigation = false) {
+    startupObserver.disconnect();
+    waitingForQuality = GM_getValue(enabledKey, false) === true;
+    navigationVideo = navigation ? page.document.querySelector('video') : null;
+    if (!waitingForQuality) return;
+    startupObserver.observe(document.documentElement, { childList: true, subtree: true });
+    if (!navigation) finishStartup();
+  }
+  function updateQualityPicker() {
+    if (GM_getValue(enabledKey, false) === true) {
+      startQualitySession();
+    } else {
+      waitingForQuality = false;
+      startupObserver.disconnect();
+      for (const [player, original] of originals) {
+        try {
+          if (original.auto === true) player.setAutoQualityMode?.(true);
+          else if (original.quality) {
+            player.setAutoQualityMode?.(false);
+            player.setQuality(original.quality, true);
+          }
+        } catch {}
+      }
+      originals.clear();
+    }
+  }
+  window.addEventListener('tsb-quality-config', updateQualityPicker);
+  window.addEventListener('tsb-quality-query', () => { try { readQualityPlayer(); } catch {} });
+  for (const type of ['loadedmetadata', 'loadeddata', 'playing']) {
+    document.addEventListener(type, event => {
+      if (event.target?.tagName !== 'VIDEO' || event.target.closest('[data-a-target="front-page-carousel"], article')) return;
+      navigationVideo = null;
+      finishStartup();
+    }, true);
+  }
+  let qualityPath = window.location.pathname;
+  const onQualityNavigation = () => {
+    if (qualityPath === window.location.pathname) return;
+    qualityPath = window.location.pathname;
+    startQualitySession(true);
+  };
+  for (const method of ['pushState', 'replaceState']) {
+    const original = window.history[method].bind(window.history);
+    window.history[method] = (...args) => { const result = original(...args); onQualityNavigation(); return result; };
+  }
+  window.addEventListener('popstate', onQualityNavigation);
+  updateQualityPicker();
+  }
+
+  const syncQualityConfig = () => {
+    document.documentElement.setAttribute('data-tsb-quality-config', JSON.stringify({
+      ttv_feature_quality_auto_v1: GM_getValue('ttv_feature_quality_auto_v1', false),
+      ttv_preferred_quality_v1: GM_getValue('ttv_preferred_quality_v1', 1080),
+    }));
+    window.dispatchEvent(new Event('tsb-quality-config'));
+  };
+  syncQualityConfig();
+  window.addEventListener('tsb-setting-change', event => {
+    if (['ttv_feature_quality_auto_v1', 'ttv_preferred_quality_v1'].includes(event.detail?.key)) syncQualityConfig();
+  });
+  const installQualityWorker = () => {
+    if (typeof unsafeWindow !== 'undefined' && unsafeWindow === window) {
+      qualityWorker();
+      return;
+    }
+    const bridge = document.createElement('script');
+    const nonce = document.querySelector('script[nonce]')?.nonce;
+    if (nonce) bridge.nonce = nonce;
+    bridge.textContent = `(${qualityWorker.toString()})();`;
+    (document.head || document.documentElement).appendChild(bridge);
+    bridge.remove();
+  };
+  installQualityWorker();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installQualityWorker, { once: true });
 })();
 
 (function () {
@@ -405,21 +572,25 @@
   const KEY_TITLE_KEYWORDS = 'tsb_title_keywords_v1';
   const SETTING_KEYS = {
     antiSpoil: 'tsb_feature_anti_spoil_v1',
+    gta6: 'tsb_feature_gta6_v1',
     titleKeywords: 'tsb_feature_title_keywords_v1',
     openWarning: 'tsb_feature_open_warning_v1',
     revealButtons: 'tsb_feature_reveal_buttons_v1',
     theater: 'ttv_feature_theater_auto_v1',
     extensions: 'ttv_feature_extensions_block_v1',
     volumeWheel: 'ttv_feature_volume_wheel_v1',
+    qualityAuto: 'ttv_feature_quality_auto_v1',
     continueWatching: 'tsb_feature_continue_watching_v1',
     featuredCarousel: 'tsb_feature_featured_carousel_v1',
     hidePinnedChat: 'tsb_feature_hide_pinned_chat_v1',
     hideDropHighlights: 'tsb_feature_hide_drop_highlights_v1',
     hideHypeTrain: 'tsb_feature_hide_hype_train_v1',
+    hideGiftSubs: 'tsb_feature_hide_gift_subs_v1',
+    hideEventsHeader: 'tsb_feature_hide_events_header_v1',
     hideChatLeaderboard: 'tsb_feature_hide_clip_leaderboard_v1',
     hideSharedChat: 'tsb_feature_hide_shared_chat_v1',
   };
-  const isSettingEnabled = key => GM_getValue(key, true) !== false;
+  const isSettingEnabled = key => GM_getValue(key, key !== SETTING_KEYS.qualityAuto) !== false;
   const saveSetting = (key, value) => {
     const enabled = !!value;
     GM_setValue(key, enabled);
@@ -455,37 +626,71 @@
   chatEventStyle.id = 'tsb-chat-event-style';
   let pinnedChatTemporarilyRevealed = false;
   const updateChatEventStyle = () => {
-    let css = '.community-highlight-stack__backlog-card:empty { display: none !important; }';
-    if (isSettingEnabled(SETTING_KEYS.hidePinnedChat) && !pinnedChatTemporarilyRevealed) {
-      css += '.community-highlight-stack__card .tw-transition:has(.pinned-chat__highlight-card) { display: none !important; }';
+    let css = '.chat-room__content:has(> #tsb-pinned-preview) { position: relative; }';
+    if ([SETTING_KEYS.hidePinnedChat, SETTING_KEYS.hideDropHighlights, SETTING_KEYS.hideHypeTrain, SETTING_KEYS.hideGiftSubs, SETTING_KEYS.hideEventsHeader, SETTING_KEYS.hideSharedChat, SETTING_KEYS.hideChatLeaderboard].some(isSettingEnabled)) {
+      css += '.community-highlight-stack__backlog-card:empty { display: none !important; }';
     }
     if (isSettingEnabled(SETTING_KEYS.hidePinnedChat)) {
-      css += '.community-highlight-stack__card .pinned-chat__highlight-card button[aria-label="Hide for yourself"] { display: none !important; }';
+      css += '.pinned-chat__highlight-card, .community-highlight:has(.pinned-chat__highlight-card), .tw-transition:has(> .community-highlight .pinned-chat__highlight-card) { display: none !important; }';
+    } else if ([SETTING_KEYS.hideDropHighlights, SETTING_KEYS.hideHypeTrain, SETTING_KEYS.hideGiftSubs, SETTING_KEYS.hideEventsHeader, SETTING_KEYS.hideSharedChat, SETTING_KEYS.hideChatLeaderboard].some(isSettingEnabled)) {
+      // Twitch laisse parfois l'épinglé caché derrière un événement masqué.
+      css += '.community-highlight:has(> .pinned-chat__highlight-card) { display: flex !important; }';
     }
     if (isSettingEnabled(SETTING_KEYS.hideDropHighlights)) {
-      css += '.community-highlight-stack__card .tw-transition:has([class*="dropsHighlight--"]) { display: none !important; }';
+      css += '[class*="dropsHighlight--"], .community-highlight:has([class*="dropsHighlight--"]), .tw-transition:has(> .community-highlight [class*="dropsHighlight--"]) { display: none !important; }';
     }
     if (isSettingEnabled(SETTING_KEYS.hideHypeTrain)) {
+      css += '.sticky-community-highlight:has([aria-controls="hype-train-expanded-view"]), [role="region"][aria-label="Train de la Hype" i], [role="region"][aria-label="Hype Train" i], [role="region"][aria-label="Heist Train" i] { display: none !important; }';
+      const trainMarkers = '#hype-train-expanded-view, [aria-label^="Heist Train," i], [aria-label^="Hype Train," i]';
+      css += `${trainMarkers}, .community-highlight:has(:is(${trainMarkers})), .tw-transition:has(> #hype-train-expanded-view) { display: none !important; }`;
       css += '.community-highlight-stack__card .tw-transition:has([class*="hype-train" i]), .community-highlight-stack__card .tw-transition:has([class*="hypetrain" i]), .community-highlight-stack__card .tw-transition:has([data-a-target*="hype-train" i]), .community-highlight-stack__card .tw-transition:has([data-a-target*="hypetrain" i]), [class*="hype-train" i], [class*="hypetrain" i], [data-a-target*="hype-train" i], [data-a-target*="hypetrain" i] { display: none !important; }';
     }
+    if (isSettingEnabled(SETTING_KEYS.hideGiftSubs)) {
+      const gift = '.gift-highlight-gradient-container, [class*="mystery-gift-chat-banner__"]';
+      css += `.tw-transition:has(> .community-highlight :is(${gift})), .community-highlight:has(:is(${gift})) { display: none !important; }`;
+    }
+    if (isSettingEnabled(SETTING_KEYS.hideEventsHeader)) {
+      css += '.community-highlight-stack__header, .tsb-events-open-button, .chat-room .community-highlight-stack__nav-target + [data-test-selector="view-all-button"] { display: none !important; }';
+    }
     if (isSettingEnabled(SETTING_KEYS.hideSharedChat)) {
-      css += '.community-highlight-stack__card:has([class*="sharedChatHighlight--"]) { display: none !important; }';
+      css += '[class*="sharedChatHighlight--"], .community-highlight:has([class*="sharedChatHighlight--"]), .tw-transition:has(> .community-highlight [class*="sharedChatHighlight--"]) { display: none !important; }';
     }
     if (isSettingEnabled(SETTING_KEYS.hideChatLeaderboard)) {
-      css += '.tw-transition:has([data-testid="leaderboard-top-three-entry"]), div:has(> div > button[aria-label="Classement précédent"]):has(> div > button[aria-label="Classement suivant"]), .community-highlight-stack__card .tw-transition:has([class*="topSupporterCollapsed__eventBadge"]), div:has(> div [class*="topSupporterCollapsed__eventBadge"]):has(> button) { display: none !important; }';
+      css += '.tw-transition:not(:has(.community-highlight, .chat-room__content)):has([data-testid="leaderboard-top-three-entry"]), div:not(:has(.community-highlight, .chat-room__content)):has(> div > button[aria-label="Classement précédent"]):has(> div > button[aria-label="Classement suivant"]), .community-highlight:has([class*="topSupporterCollapsed__eventBadge"]), div:not(:has(.community-highlight, .chat-room__content)):has(> div [class*="topSupporterCollapsed__eventBadge"]):has(> button) { display: none !important; }';
     }
     chatEventStyle.textContent = css;
+    syncPinnedPreview();
   };
   updateChatEventStyle();
   (document.head || document.documentElement).appendChild(chatEventStyle);
 
+  const markEventOpenButtons = () => {
+    document.querySelectorAll('.chat-room button, .chat-room [role="button"]').forEach(button => {
+      if (button.closest('.chat-line__message')) return;
+      const label = (button.textContent || button.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      button.classList.toggle('tsb-events-open-button', isSettingEnabled(SETTING_KEYS.hideEventsHeader) && /^(?:tout voir|voir tout|show all|view all)\s*\(\s*\d+\s*\)$/i.test(label));
+    });
+  };
+  const observeEventOpenButtons = () => {
+    let scheduled = false;
+    new MutationObserver(() => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(() => { scheduled = false; markEventOpenButtons(); });
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    markEventOpenButtons();
+  };
+  if (document.body) observeEventOpenButtons();
+  else document.addEventListener('DOMContentLoaded', observeEventOpenButtons, { once: true });
+
   window.addEventListener('tsb-setting-change', event => {
-    if ([SETTING_KEYS.hidePinnedChat, SETTING_KEYS.hideDropHighlights, SETTING_KEYS.hideHypeTrain, SETTING_KEYS.hideChatLeaderboard, SETTING_KEYS.hideSharedChat].includes(event.detail?.key)) {
+    if ([SETTING_KEYS.hidePinnedChat, SETTING_KEYS.hideDropHighlights, SETTING_KEYS.hideHypeTrain, SETTING_KEYS.hideGiftSubs, SETTING_KEYS.hideEventsHeader, SETTING_KEYS.hideChatLeaderboard, SETTING_KEYS.hideSharedChat].includes(event.detail?.key)) {
       if (event.detail?.key === SETTING_KEYS.hidePinnedChat) {
         if (!event.detail.value) pinnedChatTemporarilyRevealed = false;
         processPinnedRevealButton();
       }
       updateChatEventStyle();
+      markEventOpenButtons();
     }
   });
 
@@ -556,7 +761,12 @@
 
   const titleMatchesWhitelist = title => TITLE_WHITELIST.some(w => phraseMatches(title, w));
 
+  const mentionsGta6 = text => /(?:^|\s)(?:gta\s*(?:6|vi|six)|grand\s+theft\s+auto\s*(?:6|vi|six))(?=\s|$)/.test(normalizeText(text));
+  const isGta6Protected = (title = '', category = '') => isSettingEnabled(SETTING_KEYS.gta6)
+    && (mentionsGta6(title) || mentionsGta6(category));
+
   const isTitleBlurred = (ch, title, category = '') => {
+    if (isGta6Protected(title, category)) return !getRevealMode(ch);
     if (!isSettingEnabled(SETTING_KEYS.antiSpoil)) return false;
     if (getRevealMode(ch)) return false;
     if (titleMatchesKeyword(title || '')) return true;
@@ -595,6 +805,7 @@
   };
 
   const isBlurred = (ch, cat = '') => {
+    if (isGta6Protected('', cat)) return true;
     if (!isSettingEnabled(SETTING_KEYS.antiSpoil)) return false;
     const k = ch.toLowerCase();
     if (pendingDelete.has(k)) return false;
@@ -661,6 +872,8 @@
 
   const getCategoryFromCard = card =>
     card.querySelector('[data-a-target="preview-card-game-link"]')?.textContent?.trim() ?? '';
+
+  const SIDEBAR_CHANNEL_SELECTOR = 'a[data-test-selector="followed-channel"], a[data-test-selector="recommended-channel"], a[data-test-selector="similarity-channel"]';
 
   const getSidebarCatEl = link =>
     link.querySelector('.side-nav-card__metadata p')
@@ -970,13 +1183,22 @@
 
   function injectDynamicCSS() {
     document.getElementById('tsb-dynamic')?.remove();
-    if (!isSettingEnabled(SETTING_KEYS.antiSpoil)) return;
     const db = getDB();
     const channels = Object.keys(db).filter(ch =>
-      /^[a-z0-9_]+$/i.test(ch) && db[ch].enabled !== false && !pendingDelete.has(ch)
+      isSettingEnabled(SETTING_KEYS.antiSpoil) && /^[a-z0-9_]+$/i.test(ch) && db[ch].enabled !== false && !pendingDelete.has(ch)
     );
-    if (!channels.length) return;
     const rules = [];
+    if (isSettingEnabled(SETTING_KEYS.gta6)) {
+      const markers = [
+        ...['gta-6', 'gta6', 'gta-vi', 'gtavi', 'grand-theft-auto-vi', 'grand-theft-auto-6']
+          .map(slug => `a[href="/directory/category/${slug}"]`),
+        ...['gta6', 'gta 6', 'gta vi', 'gtavi', 'grand theft auto vi', 'grand theft auto 6']
+          .flatMap(word => [`[title*="${word}" i]`, `[alt*="${word}" i]`]),
+      ].join(',');
+      const waiting = `:is(article, [data-a-target="search-result-live-channel"], div.search-result-card):not([data-tsb-ready]):has(:is(${markers}))`;
+      rules.push(`${waiting} :is(img:not(.tw-image-avatar), video) { filter: blur(24px) brightness(.35) !important; transition: none !important; }
+        ${waiting} :is(h3, h4, [data-test-selector="search-result-live-channel__title"]) { filter: blur(5px) !important; }`);
+    }
     const s = document.createElement('style');
     s.id = 'tsb-dynamic';
     channels.forEach(ch => {
@@ -1050,7 +1272,7 @@
   }
 
   function getCardBlurState(ch, cat, title) {
-    const masked = isBlurred(ch, cat);
+    const masked = isBlurred(ch, cat) || isGta6Protected(title, cat);
     return [
       masked && getRevealMode(ch) !== 'full',
       isTitleBlurred(ch, title, cat),
@@ -1058,9 +1280,9 @@
   }
 
   function syncRevealControls(controls, ch, cat, title) {
-    const visible = isSettingEnabled(SETTING_KEYS.revealButtons) && isSettingEnabled(SETTING_KEYS.antiSpoil)
-      && ((isInList(ch) && isChannelEnabled(ch) && isBlurred(ch, cat))
-      || titleMatchesKeyword(title));
+    const visible = isSettingEnabled(SETTING_KEYS.revealButtons) && (isGta6Protected(title, cat)
+      || (isSettingEnabled(SETTING_KEYS.antiSpoil) && ((isInList(ch) && isChannelEnabled(ch) && isBlurred(ch, cat))
+      || titleMatchesKeyword(title))));
     controls.style.display = visible ? 'inline-flex' : 'none';
     const current = getRevealMode(ch);
     controls.querySelectorAll('.tsb-reveal-option').forEach(button => {
@@ -1171,7 +1393,7 @@
       const reveal = card.querySelector('.tsb-reveal-controls');
       if (reveal) syncRevealControls(reveal, ch, cat, title);
     });
-    document.querySelectorAll('a[data-test-selector="followed-channel"][data-tsb-side-done]')
+    document.querySelectorAll(SIDEBAR_CHANNEL_SELECTOR)
       .forEach(updateSidebarBlur);
     injectDynamicCSS();
   }
@@ -1542,6 +1764,10 @@
     icon.className = 'tsb-menu-icon';
     const iconMarkup = {
       [SETTING_KEYS.antiSpoil]: iconShield,
+      [SETTING_KEYS.qualityAuto]: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 22h8M12 18v4M7 9h10m-10 4h6"/></svg>',
+      [SETTING_KEYS.hideGiftSubs]: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12v9h16v-9M2 7h20v5H2zM12 7v14"/><path d="M12 7H7.5A2.5 2.5 0 1 1 10 4.5V7m2 0h4.5A2.5 2.5 0 1 0 14 4.5V7"/></svg>',
+      [SETTING_KEYS.hideEventsHeader]: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M7 14h10m-10 3h6"/></svg>',
+      [SETTING_KEYS.gta6]: iconShield,
       [SETTING_KEYS.titleKeywords]: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.5 4.5M8 10.8h5.6"/></svg>',
       [SETTING_KEYS.openWarning]: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg>',
       [SETTING_KEYS.revealButtons]: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 12s3.3-6 9.5-6 9.5 6 9.5 6-3.3 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>',
@@ -1573,6 +1799,29 @@
     row.append(icon, titleEl, input, toggle);
     host.appendChild(row);
   }
+
+  function refreshQualityChoices() {
+    const select = document.getElementById('tsb-quality-select');
+    if (!select) return;
+    let available = [];
+    try { available = JSON.parse(document.documentElement.getAttribute('data-tsb-quality-options') || '[]'); } catch {}
+    const preferred = Number(GM_getValue('ttv_preferred_quality_v1', 1080));
+    const heights = new Map();
+    available.forEach(q => { heights.set(q.height, Math.max(heights.get(q.height) || 0, q.fps)); });
+    const missing = !heights.has(preferred);
+    if (missing) heights.set(preferred, 0);
+    select.replaceChildren();
+    const off = document.createElement('option');
+    off.value = 'off'; off.textContent = 'Désactivé'; select.appendChild(off);
+    [...heights].sort((a, b) => b[0] - a[0]).forEach(([height, fps]) => {
+      const option = document.createElement('option');
+      option.value = String(height);
+      option.textContent = `${height}p${fps || ''}${missing && height === preferred ? ' (préférée)' : ''}`;
+      select.appendChild(option);
+    });
+    select.value = isSettingEnabled(SETTING_KEYS.qualityAuto) ? String(preferred) : 'off';
+  }
+  window.addEventListener('tsb-quality-options', refreshQualityChoices);
 
   function renderPanelPage(page) {
     if (!panel) return;
@@ -1623,6 +1872,7 @@
         if (!enabled) temporaryReveal.clear();
         refreshAll(); updateShieldCount();
       });
+      appendSettingToggle(options, SETTING_KEYS.gta6, 'Protection GTA 6', 'Masque le titre et l’aperçu si le titre ou la catégorie mentionne GTA 6. Demande confirmation avant ouverture.', () => refreshAll());
       appendSettingToggle(options, SETTING_KEYS.titleKeywords, 'Filtrer par mots-clés', 'Masque les titres qui contiennent les mots de ta liste.', () => refreshAll());
       appendSettingToggle(options, SETTING_KEYS.openWarning, 'Confirmer avant ouverture', 'Demande confirmation avant d’ouvrir une chaîne masquée.');
       appendSettingToggle(options, SETTING_KEYS.revealButtons, 'Révéler le titre ou l’aperçu', 'Affiche temporairement les informations masquées.', enabled => {
@@ -1673,12 +1923,40 @@
       appendSettingToggle(options, SETTING_KEYS.featuredCarousel, 'Masquer le carrousel à la une', 'Masque le grand aperçu des streams mis en avant sur l’accueil Twitch.');
       appendSettingToggle(options, SETTING_KEYS.continueWatching, 'Masquer « Regarder la suite »', 'Masque cette rangée de vidéos sur la page d’accueil Twitch.');
     } else if (page === 'player') {
+      const qualityRow = document.createElement('label');
+      qualityRow.className = 'tsb-menu-row';
+      const qualityIcon = document.createElement('span');
+      qualityIcon.className = 'tsb-menu-icon';
+      qualityIcon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 22h8M12 18v4"/></svg>';
+      const qualityLabel = document.createElement('span');
+      qualityLabel.className = 'tsb-menu-label';
+      qualityLabel.textContent = 'Qualité';
+      const qualitySelect = document.createElement('select');
+      qualitySelect.id = 'tsb-quality-select';
+      qualitySelect.setAttribute('aria-label', 'Qualité');
+      qualitySelect.style.cssText = 'background:var(--color-background-input,#18181b);color:inherit;border:1px solid var(--color-border-base,#53535f);border-radius:4px;padding:4px;';
+      qualitySelect.addEventListener('change', () => {
+        if (qualitySelect.value === 'off') {
+          saveSetting(SETTING_KEYS.qualityAuto, false);
+          return;
+        }
+        const value = Number(qualitySelect.value);
+        GM_setValue('ttv_preferred_quality_v1', value);
+        window.dispatchEvent(new CustomEvent('tsb-setting-change', { detail: { key: 'ttv_preferred_quality_v1', value } }));
+        saveSetting(SETTING_KEYS.qualityAuto, true);
+      });
+      qualityRow.append(qualityIcon, qualityLabel, qualitySelect);
+      options.appendChild(qualityRow);
+      refreshQualityChoices();
+      window.dispatchEvent(new Event('tsb-quality-query'));
       appendSettingToggle(options, SETTING_KEYS.theater, 'Mode théâtre automatique', 'Active le mode théâtre au démarrage d’un stream.');
       appendSettingToggle(options, SETTING_KEYS.extensions, 'Masquer les extensions Twitch', 'Cache les overlays et panneaux d’extensions qui recouvrent le stream.');
       appendSettingToggle(options, SETTING_KEYS.volumeWheel, 'Changer le volume à la molette', 'Chaque cran modifie le volume de 1 %.');
       appendSettingToggle(options, SETTING_KEYS.hidePinnedChat, 'Masquer les messages épinglés', 'Masque les cartes de messages épinglés au-dessus du chat.');
       appendSettingToggle(options, SETTING_KEYS.hideDropHighlights, 'Masquer les alertes de Drops', 'Masque les cartes Twitch qui annoncent les Drops dans le chat.');
       appendSettingToggle(options, SETTING_KEYS.hideHypeTrain, 'Masquer le train de la hype', 'Masque les éléments Twitch identifiés comme liés au train de la hype.');
+      appendSettingToggle(options, SETTING_KEYS.hideGiftSubs, 'Masquer les cadeaux de subs', 'Masque les bandeaux d’abonnements offerts au-dessus du chat.');
+      appendSettingToggle(options, SETTING_KEYS.hideEventsHeader, 'Masquer « Événements en cours »', 'Masque l’en-tête des événements et leur bouton « Tout voir ».');
       appendSettingToggle(options, SETTING_KEYS.hideChatLeaderboard, 'Masquer les leaderboards', 'Masque les classements de subs, Bits, clips et vues, ainsi que les objectifs d’abonnements au-dessus du chat.');
       appendSettingToggle(options, SETTING_KEYS.hideSharedChat, 'Masquer le bandeau de chat partagé', 'Masque les annonces de démarrage du chat partagé au-dessus du chat.');
     }
@@ -1811,7 +2089,69 @@
     updateShieldCount();
   }
 
+  function syncPinnedPreview() {
+    let preview = document.getElementById('tsb-pinned-preview');
+    const source = document.querySelector('.community-highlight-stack__card .pinned-chat__highlight-card');
+    if (!isSettingEnabled(SETTING_KEYS.hidePinnedChat) || !pinnedChatTemporarilyRevealed || !source) {
+      preview?.remove();
+      return;
+    }
+    const host = document.querySelector('.chat-room__content');
+    if (!host) return;
+    if (!preview) {
+      preview = document.createElement('div');
+      preview.id = 'tsb-pinned-preview';
+      preview.style.cssText = 'position:absolute;top:8px;left:8px;right:8px;z-index:10;display:flex;flex-direction:column;max-height:calc(100% - 16px);overflow:hidden;box-sizing:border-box;padding:8px 0;border:1px solid var(--color-border-base,#35353b);border-radius:12px;background:var(--color-background-elevated-2,#1f1f23);color:var(--color-text-base,#efeff1);box-shadow:var(--shadow-elevation-2,0 4px 12px rgba(0,0,0,.5));';
+      host.prepend(preview);
+    }
+    if (preview._sourceHtml === source.innerHTML) return;
+    preview._sourceHtml = source.innerHTML;
+    const content = document.createDocumentFragment();
+    const authorSource = source.querySelector('.pinned-chat__pinned-by');
+    const author = authorSource ? document.createElement('div') : null;
+    if (author) {
+      author.append(...[...authorSource.childNodes].map(node => node.cloneNode(true)));
+      author.style.cssText = 'display:flex;align-items:center;gap:4px;min-height:24px;padding:0 0 8px;margin:0 0 8px;border:0;border-radius:0;color:var(--color-text-alt-2,#adadb8);';
+      author.querySelectorAll('p').forEach(el => { el.style.margin = '0'; });
+      author.style.fontSize = getComputedStyle(authorSource).fontSize;
+    }
+    const messageSource = source.querySelector('.pinned-chat__message');
+    if (messageSource) {
+      const message = document.createElement('div');
+      const native = getComputedStyle(messageSource);
+      const lineHeight = parseFloat(native.lineHeight) || parseFloat(native.fontSize) * 1.4;
+      const authorHeight = authorSource ? Math.max(24, parseFloat(getComputedStyle(authorSource).lineHeight) || 18) + 17 : 0;
+      const scroll = document.createElement('div');
+      scroll.style.cssText = 'min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 10px;';
+      const updateExpansion = () => {
+        const expanded = preview.dataset.expanded === 'true';
+        scroll.style.maxHeight = expanded ? 'none' : `${Math.ceil(authorHeight + lineHeight * 4)}px`;
+        preview.setAttribute('aria-expanded', String(expanded));
+      };
+      const toggleExpansion = () => {
+        preview.dataset.expanded = String(preview.dataset.expanded !== 'true');
+        updateExpansion();
+      };
+      preview.onclick = event => {
+        if (event.target.closest('a, button, input, [role="button"]') || !window.getSelection().isCollapsed) return;
+        toggleExpansion();
+      };
+      updateExpansion();
+      message.append(...[...messageSource.childNodes].map(node => node.cloneNode(true)));
+      message.style.cssText = 'display:block;box-sizing:border-box;width:100%;margin:0;padding:0;border:0;border-radius:0;white-space:normal;overflow-wrap:anywhere;';
+      for (const property of ['font-family', 'font-size', 'font-weight', 'line-height', 'color']) {
+        message.style.setProperty(property, native.getPropertyValue(property));
+      }
+      if (author) scroll.appendChild(author);
+      scroll.appendChild(message);
+      content.appendChild(scroll);
+    }
+    content.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
+    preview.replaceChildren(content);
+  }
+
   function processPinnedRevealButton() {
+    syncPinnedPreview();
     const selector = 'button[data-test-selector="chat-viewer-list"]';
     const existing = document.querySelector('.tsb-pinned-reveal-btn');
     const pinnedMessageExists = !!document.querySelector('.community-highlight-stack__card .pinned-chat__highlight-card');
@@ -1978,7 +2318,8 @@
       const sideCat = getCategoryFromSidebar(link);
       const revealMode = getRevealMode(ch);
       const channelMasked = isBlurred(ch, sideCat) && revealMode !== 'full' && revealMode !== 'title';
-      const hasTitleRules = isSettingEnabled(SETTING_KEYS.titleKeywords) && getTitleKeywords().length > 0;
+      const hasTitleRules = isSettingEnabled(SETTING_KEYS.gta6)
+        || (isSettingEnabled(SETTING_KEYS.titleKeywords) && getTitleKeywords().length > 0);
       const checkTitle = channelMasked || hasTitleRules || prevBlurred;
       const canRevealByTitle = hasTitleRules || !!getEntry(ch)?.whitelist || !channelMasked;
       const setTooltipHidden = hidden => {
@@ -2089,14 +2430,14 @@
   const scan = () => {
     document.querySelectorAll('article').forEach(processCard);
     document.querySelectorAll('[data-a-target="search-result-live-channel"], div.search-result-card').forEach(processSearchCard);
-    document.querySelectorAll('a[data-test-selector="followed-channel"]').forEach(processSidebarItem);
+    document.querySelectorAll(SIDEBAR_CHANNEL_SELECTOR).forEach(processSidebarItem);
     processUserMenu();
     scanAllAvatarsOnPage();
   };
 
   let allowProtectedNavigation = false;
 
-  function showStreamWarning(link, href, openNewTab) {
+  function showStreamWarning(link, href, openNewTab, gta6Protected = false) {
     if (document.getElementById('tsb-warning-overlay')) return;
     const overlay = document.createElement('div');
     overlay.id = 'tsb-warning-overlay';
@@ -2108,7 +2449,7 @@
     dialog.setAttribute('aria-labelledby', 'tsb-warning-title');
     const heading = document.createElement('h2');
     heading.id = 'tsb-warning-title';
-    heading.textContent = 'Chaîne protégée';
+    heading.textContent = gta6Protected ? 'Attention : GTA 6' : 'Chaîne protégée';
     const message = document.createElement('p');
     message.textContent = 'Cette chaîne est masquée par l’anti-spoil. Son stream peut révéler des éléments. Voulez-vous l’ouvrir quand même ?';
     const actions = document.createElement('div');
@@ -2121,11 +2462,24 @@
     open.id = 'tsb-warning-open';
     open.type = 'button';
     open.textContent = 'Ouvrir le stream';
+    const unlockAt = performance.now() + (gta6Protected ? 5000 : 0);
+    let countdown = null;
+    if (gta6Protected) {
+      const updateCountdown = () => {
+        const remaining = Math.max(0, Math.ceil((unlockAt - performance.now()) / 1000));
+        open.disabled = remaining > 0;
+        open.textContent = remaining ? `Ouvrir le stream (${remaining} s)` : 'Ouvrir le stream';
+        if (!remaining) clearInterval(countdown);
+      };
+      updateCountdown();
+      countdown = setInterval(updateCountdown, 100);
+    }
     actions.append(stay, open);
     dialog.append(heading, message, actions);
     overlay.appendChild(dialog);
 
     const close = () => {
+      clearInterval(countdown);
       overlay.remove();
       document.removeEventListener('keydown', onKeyDown, true);
     };
@@ -2133,12 +2487,13 @@
       if (event.key === 'Escape') { event.preventDefault(); close(); }
       if (event.key === 'Tab') {
         event.preventDefault();
-        (document.activeElement === stay ? open : stay).focus();
+        (document.activeElement === stay && !open.disabled ? open : stay).focus();
       }
     };
     stay.addEventListener('click', close);
     overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
     open.addEventListener('click', () => {
+      if (open.disabled || performance.now() < unlockAt) return;
       close();
       if (openNewTab) {
         window.open(href, '_blank', 'noopener');
@@ -2155,7 +2510,7 @@
   }
 
   function handleProtectedNavigation(event) {
-    if (!isSettingEnabled(SETTING_KEYS.openWarning) || allowProtectedNavigation || event.defaultPrevented || event.button > 1) return;
+    if (allowProtectedNavigation || event.defaultPrevented || event.button > 1) return;
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
     if (!target || target.closest('#tsb-panel, #tsb-warning-overlay, .tsb-reveal-controls, [data-tsb-control="1"]')) return;
     const link = target?.closest('a[href]');
@@ -2177,17 +2532,20 @@
         ?? card.querySelector('a[href*="/directory/category"]');
       category = categoryEl?.textContent?.trim() ?? '';
     } else {
-      const sidebar = link.closest('a[data-test-selector="followed-channel"]');
+      const sidebar = link.closest(SIDEBAR_CHANNEL_SELECTOR);
       if (sidebar) category = getCategoryFromSidebar(sidebar);
     }
-    const title = card?.querySelector('[data-test-selector="search-result-live-channel__title"], [data-a-target="preview-card-title-link"], h3, h4')?.textContent?.trim() ?? '';
+    const title = card?.querySelector('[data-test-selector="search-result-live-channel__title"], [data-a-target="preview-card-title-link"], h3, h4')?.textContent?.trim()
+      ?? getSidebarTooltipTitle(ch) ?? '';
+    const gta6Protected = isGta6Protected(title, category);
+    if (!gta6Protected && !isSettingEnabled(SETTING_KEYS.openWarning)) return;
     const channelMasked = isInList(ch) && isChannelEnabled(ch) && isBlurred(ch, category) && getRevealMode(ch) !== 'full';
-    if (!channelMasked && !isTitleBlurred(ch, title, category)) return;
+    if (!gta6Protected && !channelMasked && !isTitleBlurred(ch, title, category)) return;
 
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation?.();
-    showStreamWarning(link, url.href, event.button === 1 || event.ctrlKey || event.metaKey || event.shiftKey || link.target === '_blank');
+    showStreamWarning(link, url.href, event.button === 1 || event.ctrlKey || event.metaKey || event.shiftKey || link.target === '_blank', gta6Protected);
   }
 
   const observe = () => {
@@ -2222,10 +2580,10 @@
         if (changesSpoilerContent) invalidateReady(parentCard);
         queueCard(parentCard);
       }
+      if (element.closest?.('.pinned-chat__highlight-card')) pendingPinnedRevealButton = true;
       if (node.nodeType !== 1) return;
       if (node.matches('.pinned-chat__highlight-card') ||
-          node.querySelector('.pinned-chat__highlight-card') ||
-          element.closest?.('.pinned-chat__highlight-card')) pendingPinnedRevealButton = true;
+          node.querySelector('.pinned-chat__highlight-card')) pendingPinnedRevealButton = true;
       if (node.matches('button[data-test-selector="chat-viewer-list"]') ||
           node.querySelector('button[data-test-selector="chat-viewer-list"]')) pendingPinnedRevealButton = true;
       if (node.matches(cardSelector)) {
@@ -2236,8 +2594,8 @@
         if (changesSpoilerContent) invalidateReady(card);
         queueCard(card);
       });
-      if (node.matches('a[data-test-selector="followed-channel"]')) processSidebarItem(node);
-      node.querySelectorAll('a[data-test-selector="followed-channel"]').forEach(processSidebarItem);
+      if (node.matches(SIDEBAR_CHANNEL_SELECTOR)) processSidebarItem(node);
+      node.querySelectorAll(SIDEBAR_CHANNEL_SELECTOR).forEach(processSidebarItem);
       if (node.matches('[data-a-target="dropdown-logout"]') ||
           node.querySelector('[data-a-target="dropdown-logout"]')) pendingUserMenu = true;
     };
@@ -2254,16 +2612,26 @@
           }
         }
       }
-      if (!pendingCards.size && !pendingUserMenu && !pendingPinnedRevealButton) return;
-      clearTimeout(timer);
+      if (document.querySelector('[data-a-target="dropdown-logout"]') &&
+          !document.querySelector('.tsb-shield-btn')) pendingUserMenu = true;
+      if (!document.querySelector('.tsb-pinned-reveal-btn') &&
+          document.querySelector('.community-highlight-stack__card .pinned-chat__highlight-card') &&
+          document.querySelector('button[data-test-selector="chat-viewer-list"]')) pendingPinnedRevealButton = true;
+      if (pendingUserMenu) {
+        pendingUserMenu = false;
+        processUserMenu();
+      }
+      if (pendingPinnedRevealButton) {
+        pendingPinnedRevealButton = false;
+        processPinnedRevealButton();
+      }
+      if (!pendingCards.size || timer !== null) return;
       timer = setTimeout(() => {
         timer = null;
         pendingCards.forEach((process, card) => { if (card.isConnected) process(card); });
         pendingCards.clear();
         if (pendingUserMenu) processUserMenu();
         pendingUserMenu = false;
-        if (pendingPinnedRevealButton) processPinnedRevealButton();
-        pendingPinnedRevealButton = false;
       }, 60);
     }).observe(document.body, {
       childList: true, subtree: true, characterData: true,
