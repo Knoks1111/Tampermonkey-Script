@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube – All in One
 // @namespace    http://tampermonkey.net/
-// @version      8.2.2
+// @version      8.2.3
 // @updateURL    https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/YouTube-All-in-One.user.js
 // @downloadURL  https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/YouTube-All-in-One.user.js
 // @description  Volume précis à 1% sur YouTube + qualité max automatique + sans Shorts
@@ -51,7 +51,10 @@
     '.ytp-network-info,.ytp-offline-slate,yt-notification-action-renderer{display:none!important}' +
     'ytd-guide-entry-renderer:has(a[title="Shorts"]),ytd-mini-guide-entry-renderer:has(a[title="Shorts"]),' +
     'ytd-reel-shelf-renderer,ytd-rich-shelf-renderer[is-shorts],' +
-    'ytm-shorts-lockup-view-model,ytd-shorts-lockup-view-model{display:none!important}';
+    'ytm-shorts-lockup-view-model,ytd-shorts-lockup-view-model,' +
+    // L'onglet Shorts des chaînes est masqué en CSS et jamais retiré du DOM :
+    // le supprimer casse le chargement paresseux de la grille « Vidéos ».
+    'yt-tab-shape[tab-title="Shorts"],tp-yt-paper-tab[tab-title="Shorts"]{display:none!important}';
   (document.head || document.documentElement).appendChild(_s);
 
   // ── Badge % ──────────────────────────────────────────────────────
@@ -442,7 +445,7 @@
       if (URL_CHANNEL.test(url)) {
         const m = URL_CHSHORT.exec(url); if (m) { location.href = m[1]; return; }
         removeShortShelves();
-        qs('[is-shorts],[is-reel-item-style-avatar-circle],ytd-reel-item-renderer,[tab-title="Shorts"]').forEach(rm);
+        qs('[is-shorts],[is-reel-item-style-avatar-circle],ytd-reel-item-renderer').forEach(rm);
       }
       if (URL_SEARCH.test(url))  { removeShortShelves(); qs('[is-shorts],[is-reel-item-style-avatar-circle],ytd-reel-item-renderer,ytd-video-renderer:has([href*="/shorts/"])').forEach(rm); }
     }

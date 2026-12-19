@@ -2,7 +2,7 @@
 // @name         Twitch – All in One
 // @author       Knoks
 // @namespace    https://github.com/local/twitch-theater-mode
-// @version      1.8.8
+// @version      1.8.13
 // @updateURL    https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/Twitch-All-in-One.user.js
 // @downloadURL  https://raw.githubusercontent.com/Knoks1111/Tampermonkey-Script/main/Twitch-All-in-One.user.js
 // @description  Mode Studio automatique, volume à la molette, anti-spoil et masquage personnalisable des éléments Twitch.
@@ -11,6 +11,7 @@
 // @match        https://twitch.tv/*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_info
 // @grant        unsafeWindow
 // @sandbox      raw
 // @run-at       document-start
@@ -169,6 +170,7 @@
   const page = window;
   const originals = new Map();
   let waitingForQuality = false, navigationVideo = null;
+  let verifyTimer = null;
 
   function findQualityPlayer(video) {
     for (let el = video; el; el = el.parentElement) {
@@ -228,6 +230,39 @@
     } catch {}
   }
 
+  function isQualityApplied(player, selected) {
+    const current = player.getQuality?.();
+    const auto = player.isAutoQualityMode?.();
+    return auto === false && current?.group === selected.group && current?.name === selected.name;
+  }
+
+  function clearVerifyTimer() {
+    if (verifyTimer !== null) {
+      clearTimeout(verifyTimer);
+      verifyTimer = null;
+    }
+  }
+
+  function scheduleVerify(delay) {
+    clearVerifyTimer();
+    verifyTimer = setTimeout(verifyQuality, delay);
+  }
+
+  function verifyQuality() {
+    verifyTimer = null;
+    if (GM_getValue(enabledKey, false) !== true) return;
+    let applied = false;
+    try {
+      const {player, qualities} = readQualityPlayer();
+      const selected = player && chooseQuality(qualities, Number(GM_getValue(targetKey, 1080)));
+      if (player && selected) {
+        applied = isQualityApplied(player, selected);
+        if (!applied) applyQuality();
+      }
+    } catch {}
+    if (!applied && GM_getValue(enabledKey, false) === true) scheduleVerify(3000);
+  }
+
   const startupObserver = new MutationObserver(() => {
     if (navigationVideo?.isConnected !== false && navigationVideo) {
       const video = page.document.querySelector('video');
@@ -240,9 +275,11 @@
     waitingForQuality = false;
     navigationVideo = null;
     startupObserver.disconnect();
+    scheduleVerify(1000);
   }
   function startQualitySession(navigation = false) {
     startupObserver.disconnect();
+    clearVerifyTimer();
     waitingForQuality = GM_getValue(enabledKey, false) === true;
     navigationVideo = navigation ? page.document.querySelector('video') : null;
     if (!waitingForQuality) return;
@@ -255,6 +292,7 @@
     } else {
       waitingForQuality = false;
       startupObserver.disconnect();
+      clearVerifyTimer();
       for (const [player, original] of originals) {
         try {
           if (original.auto === true) player.setAutoQualityMode?.(true);
@@ -539,12 +577,34 @@
       x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
   }
 
+  // Surface passive du lecteur : uniquement ces éléments doivent piloter le volume.
+  const PLAYER_SURFACE_SELECTOR = [
+    'video',
+    '[data-a-target="player-overlay-click-handler"]',
+    '[data-a-target="ax-overlay"]',
+    '[data-a-target="video-ref"]',
+    '[data-a-target="video-player"]',
+    '.video-ref',
+    '.video-player__container',
+    '.video-player__default-player',
+    '.video-player__overlay',
+    '.player-overlay-background'
+  ].join(',');
+
+  // N'agit que si la molette vise directement le lecteur, pas un élément posé devant.
+  function isPlayerSurfaceTarget(event, video) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+    const target = path.find(node => node && node.nodeType === 1);
+    return !!target && (target === video || target.matches?.(PLAYER_SURFACE_SELECTOR) === true);
+  }
+
   // La vidéo étant recouverte, détecter la molette avec les coordonnées du curseur.
   document.addEventListener('wheel', (e) => {
     if (GM_getValue(VOLUME_WHEEL_SETTING_KEY, true) === false) return;
     const video = [...document.querySelectorAll('video')]
       .find(candidate => isPointInVideo(candidate, e.clientX, e.clientY));
     if (!video) return;
+    if (!isPlayerSurfaceTarget(e, video)) return;
 
     e.preventDefault();
     e.stopPropagation();
@@ -570,6 +630,7 @@
 
   const KEY_OLD = 'tsb_v4', KEY = 'tsb_v5';
   const KEY_TITLE_KEYWORDS = 'tsb_title_keywords_v1';
+  const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script?.version) || '1.8.13';
   const SETTING_KEYS = {
     antiSpoil: 'tsb_feature_anti_spoil_v1',
     gta6: 'tsb_feature_gta6_v1',
@@ -590,7 +651,8 @@
     hideChatLeaderboard: 'tsb_feature_hide_clip_leaderboard_v1',
     hideSharedChat: 'tsb_feature_hide_shared_chat_v1',
   };
-  const isSettingEnabled = key => GM_getValue(key, key !== SETTING_KEYS.qualityAuto) !== false;
+  const DEFAULT_OFF_SETTINGS = new Set([SETTING_KEYS.qualityAuto, SETTING_KEYS.gta6]);
+  const isSettingEnabled = key => GM_getValue(key, !DEFAULT_OFF_SETTINGS.has(key)) !== false;
   const saveSetting = (key, value) => {
     const enabled = !!value;
     GM_setValue(key, enabled);
@@ -964,6 +1026,10 @@
         font-weight: 600; font-size: 1.25rem; color: #efeff1;
       }
       .tsb-menu-header > span { flex: 1; }
+      .tsb-menu-header > .tsb-menu-version {
+        flex: 0 0 auto; font-size: 0.95rem; font-weight: 500; color: #adadb8;
+        white-space: nowrap; font-variant-numeric: tabular-nums;
+      }
       .tsb-menu-page-body { padding: 6px 5px 9px; overflow-y: auto; }
       .tsb-menu-list { display: flex; flex-direction: column; gap: 0; }
       .tsb-menu-row {
@@ -1741,6 +1807,7 @@
     panel.innerHTML = `
       <div class="tsb-menu-header">
         <span>Paramètres</span>
+        <span class="tsb-menu-version" title="Version du script">v${SCRIPT_VERSION}</span>
         <button id="tsb-panel-close" data-tsb-close title="Fermer" type="button">${iconClose}</button>
       </div>
       <div class="tsb-menu-page-body">
